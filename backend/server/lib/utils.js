@@ -742,16 +742,13 @@ function loadAndResolveConf(path) {
  * @returns true if they are equal else false
  */
 function areObjectsEqual(objA, objB) {
-    if (objA === objB) return true; // Check for reference equality and primitive types
-
-    // Not objects or one is null
-    if (typeof objA !== 'object' || objA === null || typeof objB !== 'object' || objB === null) return false; 
+    if (objA === objB) return true;
+    if (typeof objA !== 'object' || objA === null || typeof objB !== 'object' || objB === null) return false;
+    if (Array.isArray(objA) !== Array.isArray(objB)) return false;
 
     const keysA = Object.keys(objA), keysB = Object.keys(objB);
-    if (keysA.length !== keysB.length) return false; // Different number of properties
-
-    for (const key of keysA) if ( (!keysB.includes(key)) || (!areObjectsEqual(objA[key], objB[key])) ) 
-        return false; // Property missing or values don't match recursively
+    if (keysA.length !== keysB.length) return false;
+    for (const key of keysA) if (!keysB.includes(key) || !areObjectsEqual(objA[key], objB[key])) return false;
 
     return true;
 }
