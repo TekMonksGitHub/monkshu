@@ -45,8 +45,8 @@ async function setAppAsPWA(timeout=10000, appName=getCurrentAppName(), manifestd
  */
  function navigate(url, dontEncode=false) {
 	let normalizedUrl = getBalancedURL(_getRewrittenURL(url));	// normalize
-	if (!_isEncodedURL(normalizedUrl.href) && (!dontEncode)) normalizedUrl = new URL(encodeURL(url));
-	window.location.assign(normalizedUrl.href);
+	if (!_isEncodedURL(normalizedUrl) && (!dontEncode)) normalizedUrl = new URL(encodeURL(url)).href;
+	window.location.assign(normalizedUrl);
 }
 
 /**
