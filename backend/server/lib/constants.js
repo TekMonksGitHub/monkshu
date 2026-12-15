@@ -18,6 +18,7 @@ exports.APPROOTDIRS = [rootdir + "/../apps"];
 exports.LIBDIR = rootdir + "/lib";
 exports.APISDIR = rootdir + "/apis";
 exports.LOGDIR = rootdir + "/logs";
+exports.DBDIR = rootdir + "/db";
 exports.JAVADIR = rootdir + "/java";
 exports.GLOBALMEMLOGDIR = rootdir+"/logs";
 exports.API_REGISTRY = confdir + "/apiregistry.json";
