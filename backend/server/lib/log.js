@@ -9,7 +9,13 @@ const path = require("path");
 const log_conf = require(CONSTANTS.LOGSCONF);
 const utils = require(`${CONSTANTS.LIBDIR}/utils.js`);
 const ffs = require(`${CONSTANTS.LIBDIR}/FastFileWriter.js`);
+const db = require(`${CONSTANTS.LIBDIR}/db.js`);
 const loggers = {};
+
+/* logs DB, each log line is saved to it as a row, additional_info is JSON */
+const DB_SCHEMA = ["CREATE TABLE IF NOT EXISTS logs(id integer primary key autoincrement, filename text, line integer, column integer, timestamp integer, level text, pid integer, message text, additional_info text)",
+	"CREATE INDEX IF NOT EXISTS logs_timestamp ON logs(timestamp)"];
+const DB_INSERT = "INSERT INTO logs(filename, line, column, timestamp, level, pid, message, additional_info) VALUES (?,?,?,?,?,?,?,?)";
 
 function initGlobalLoggerSync(logName) {
 	/* create the logger */
@@ -17,7 +23,13 @@ function initGlobalLoggerSync(logName) {
 	const filewriter = ffs.createFileWriter(logName,log_conf.fileCloseTimeOut,"utf8");
 	
 	global.LOG = new Logger(logName, log_conf.max_log_mb*1024*1024, filewriter);	// 100 MB log max
-	
+
+	if (log_conf.dblog) {	/* init the logs DB */
+		const logsDB = db.getDBDriver("sqlite", `${CONSTANTS.LOGDIR}/logs.db`, DB_SCHEMA);
+		logsDB.init().then(_ => logsDB.runCmd("PRAGMA journal_mode=WAL")).then(_ => logsDB.runCmd("PRAGMA synchronous=OFF"))
+			.then(_ => LOG.logsDB = logsDB).catch(err => LOG.error(`Logs DB init failed, DB logging is off, error is ${err}.`));
+	}
+
 	LOG.info("*************************************", true);
 	LOG.info("*************************************", true);
 	LOG.info("Logging subsystem initialized.", true);
@@ -54,13 +66,13 @@ Logger = function(path, maxsize, filewriter) {
 	this._oldStderrWrite = process.stderr.write;
 }
 
-Logger.prototype.info = function(s, sync) {this.writeFile("info", s, sync);}
+Logger.prototype.info = function(s, sync, additional_info) {this.writeFile("info", s, sync, additional_info);}
 
-Logger.prototype.debug = function(s, sync) {if (log_conf.debug) this.writeFile("debug", s, sync);}
+Logger.prototype.debug = function(s, sync, additional_info) {if (log_conf.debug) this.writeFile("debug", s, sync, additional_info);}
 
-Logger.prototype.warn = function(s, sync) {this.writeFile("warning", s && s.stack ? s.stack:s, sync);}
+Logger.prototype.warn = function(s, sync, additional_info) {this.writeFile("warning", s && s.stack ? s.stack:s, sync, additional_info);}
 
-Logger.prototype.error = function(s, sync) {this.writeFile("error", s && s.stack ? s.stack:s, sync);}
+Logger.prototype.error = function(s, sync, additional_info) {this.writeFile("error", s && s.stack ? s.stack:s, sync, additional_info);}
 
 Logger.prototype.truncate = function(s) {return s && s.length > CONSTANTS.MAX_LOG ? s.substring(0, CONSTANTS.MAX_LOG) : s}
 
@@ -93,16 +105,24 @@ Logger.prototype.overrideConsole = function() {
 	});
 }
 
-Logger.prototype.getLogContents = function(callback) {
-	fs.readFile(this.path, "utf8", function(err, data){
-		if (err) callback("Unable to read the log",null);
-		else {const entries = []; for (const entry of data.trim().split("\n")) entries.push(JSON.parse(entry)); callback(null, entries);}
+/* dbQuery is {sql, params}, if given, the rows of the logs DB are returned, else the log file contents, the latest maxsize bytes at most */
+Logger.prototype.getLogContents = function(callback, dbQuery) {
+	if (dbQuery) return this.logsDB ? this.logsDB.getQuery(dbQuery.sql, dbQuery.params).then(rows => rows ? callback(null, rows) : callback("Unable to query the logs DB", null)) : callback("DB logging is not enabled", null);
+
+	fs.stat(this.path, (err, stats) => {
+		if (err) return callback("Unable to read the log", null);
+		const start = Math.max(0, stats.size - this.maxsize); let data = "";
+		fs.createReadStream(this.path, {encoding: "utf8", start}).on("data", chunk => data += chunk).on("error", _ => callback("Unable to read the log", null))
+			.on("end", _ => {
+				const lines = data.trim().split("\n"); if (start) lines.shift();
+				callback(null, lines.map(line => JSON.parse(line)));
+			});
 	});
 }
 
-Logger.prototype.writeFile = function(level, s, sync) {
+Logger.prototype.writeFile = function(level, s, sync, additional_info) {
 	const caller = _getCaller(), fileInfo = `${caller.filename}:${caller.line}:${caller.column}`;
-	const msg = JSON.stringify({ts: utils.getDateTime(), level, file: fileInfo, pid: process.pid, message: s})+"\n";
+	const msg = JSON.stringify({ts: utils.getDateTime(), level, file: fileInfo, pid: process.pid, message: s, additional_info})+"\n";
 	const _errorHandler = err => {
 		this._origLog("Logger error!\n"+err);
 		this._origLog(msg);
@@ -119,6 +139,11 @@ Logger.prototype.writeFile = function(level, s, sync) {
 	} else {
 		try {fs.appendFileSync(this.path, msg);}
 		catch (err) {_errorHandler(err)};
+	}
+
+	if (this.logsDB) {
+		const row = [caller.filename, caller.line, caller.column, Date.now(), level, process.pid, typeof s == "string" ? s : JSON.stringify(s), JSON.stringify(additional_info)];
+		this.logsDB.runCmd(DB_INSERT, row).then(saved => {if (!saved) this.logsDB = null;});	// stops DB logging on an error
 	}
 }
 
