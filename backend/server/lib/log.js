@@ -12,6 +12,10 @@ const ffs = require(`${CONSTANTS.LIBDIR}/FastFileWriter.js`);
 const db = require(`${CONSTANTS.LIBDIR}/db.js`);
 const loggers = {};
 
+const DB_SCHEMA = ["CREATE TABLE IF NOT EXISTS audit(id integer primary key autoincrement, ts text, level text, file text, pid integer, message text, additional_info text)",
+	"CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts)"];
+const DB_INSERT = "INSERT INTO audit(ts, level, file, pid, message, additional_info) SELECT value->>'$.ts', value->>'$.level', value->>'$.file', value->>'$.pid', value->>'$.message', value->'$.additional_info' FROM json_each(?)";
+
 function initGlobalLoggerSync(logName) {
 	/* create the logger */
 	if (!fs.existsSync(CONSTANTS.LOGDIR)) {fs.mkdirSync(CONSTANTS.LOGDIR);}
@@ -64,6 +68,8 @@ Logger.prototype.warn = function(s, sync) {this.writeFile("warning", s && s.stac
 
 Logger.prototype.error = function(s, sync) {this.writeFile("error", s && s.stack ? s.stack:s, sync);}
 
+Logger.prototype.audit = function(message, additional_info) {this.writeFile("audit", message, undefined, additional_info);}
+
 Logger.prototype.truncate = function(s) {return s && s.length > CONSTANTS.MAX_LOG ? s.substring(0, CONSTANTS.MAX_LOG) : s}
 
 Logger.prototype.console = function(s) {
@@ -102,9 +108,9 @@ Logger.prototype.getLogContents = function(callback) {
 	});
 }
 
-Logger.prototype.writeFile = function(level, s, sync) {
+Logger.prototype.writeFile = function(level, s, sync, additional_info) {
 	const caller = _getCaller(), fileInfo = `${caller.filename}:${caller.line}:${caller.column}`;
-	const msg = JSON.stringify({ts: utils.getDateTime(), level, file: fileInfo, pid: process.pid, message: s})+"\n";
+	const msg = JSON.stringify({ts: utils.getDateTime(), level, file: fileInfo, pid: process.pid, message: s, additional_info})+"\n";
 	const _errorHandler = err => {
 		this._origLog("Logger error!\n"+err);
 		this._origLog(msg);
@@ -126,7 +132,7 @@ Logger.prototype.writeFile = function(level, s, sync) {
 	}
 
 	if (this.dbLog) {
-		this.pendingDBLogs.push(s);
+		this.pendingDBLogs.push(msg);
 		this.saveTimer = this.saveTimer || setTimeout(_ => this.saveToDB(), log_conf.log_outputs.flush_ms);
 	}
 }
@@ -149,19 +155,18 @@ function _getCaller() {
 }
 
 /* log_file and db_file are a name or a full path, default <name>.ndjson in Monkshu's logs folder and <name>.db in its db folder
-   ndjson runs if ndjsonlog is true in log.json, the DB if dblog is true and you give insert (and schema), read it with logger.query(sql, params) */
-function getLogger(name, {log_file = `${name}.ndjson`, db_file = `${name}.db`, schema = [], insert} = {}) {
+   ndjson runs if ndjsonlog is true in log.json, the DB if dblog is true, use logger.audit(message, additional_info), read it with logger.query(sql, params) */
+function getLogger(name, {log_file = `${name}.ndjson`, db_file = `${name}.db`} = {}) {
 	if (loggers[name]) return loggers[name];
 
 	const logFile = path.resolve(CONSTANTS.LOGDIR, log_file);
 	const filewriter = ffs.createFileWriter(logFile, log_conf.fileCloseTimeOut, "utf8");
 	const logger = loggers[name] = new Logger(logFile, log_conf.max_log_mb*1024*1024, filewriter);
 
-	if (insert && log_conf.log_outputs?.dblog === true) {
+	if (log_conf.log_outputs?.dblog === true) {
 		logger.dbLog = true;
 		logger.pendingDBLogs = [];
-		logger.insertSQL = insert;
-		logger.logsDB = db.getDBDriver("sqlite", path.resolve(CONSTANTS.DBDIR, db_file), schema);
+		logger.logsDB = db.getDBDriver("sqlite", path.resolve(CONSTANTS.DBDIR, db_file), DB_SCHEMA);
 		logger.dbReady = logger.initLogsDB();
 	}
 	return logger;
@@ -169,7 +174,7 @@ function getLogger(name, {log_file = `${name}.ndjson`, db_file = `${name}.db`, s
 
 Logger.prototype.initLogsDB = async function() {
 	try {
-		await this.logsDB.init();	// creates the DB with the app's schema if it does not exist
+		await this.logsDB.init();	// creates the DB with the fixed schema if it does not exist
 		await this.logsDB.runCmd("PRAGMA journal_mode=WAL");
 		await this.logsDB.runCmd("PRAGMA synchronous=NORMAL");
 	} catch (err) {this.dbLog = false;}
@@ -177,7 +182,7 @@ Logger.prototype.initLogsDB = async function() {
 
 Logger.prototype.saveToDB = async function() {
 	await this.dbReady;
-	this.dbLog = !!await this.logsDB.runCmd(this.insertSQL, [`[${this.pendingDBLogs.splice(0)}]`]);
+	this.dbLog = !!await this.logsDB.runCmd(DB_INSERT, [`[${this.pendingDBLogs.splice(0)}]`]);
 	this.saveTimer = this.pendingDBLogs.length && this.dbLog ?setTimeout(_ => this.saveToDB(),log_conf.log_outputs.flush_ms) : null;
 }
 
