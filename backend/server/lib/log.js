@@ -9,6 +9,7 @@ const path = require("path");
 const log_conf = require(CONSTANTS.LOGSCONF);
 const utils = require(`${CONSTANTS.LIBDIR}/utils.js`);
 const ffs = require(`${CONSTANTS.LIBDIR}/FastFileWriter.js`);
+const db = require(`${CONSTANTS.LIBDIR}/db.js`);
 const loggers = {};
 
 function initGlobalLoggerSync(logName) {
@@ -43,12 +44,13 @@ function doService(jsonReq, servObject, _headers, _url, apiconf) {
 	}
 }
 
-module.exports = {initGlobalLoggerSync, doService};
+module.exports = {initGlobalLoggerSync, doService, getLogger};
 
 Logger = function(path, maxsize, filewriter) {
 	this.path = path;
 	this.maxsize = maxsize;
 	this.filewriter = filewriter;
+	this.ndjsonLog = log_conf.log_outputs?.ndjsonlog === true;
 	this._origLog = global.console.log;
 	this._oldStdoutWrite = process.stdout.write;
 	this._oldStderrWrite = process.stderr.write;
@@ -113,12 +115,19 @@ Logger.prototype.writeFile = function(level, s, sync) {
 	if (log_conf.console_everything && (!s.startsWith('[stdout]')) && (!s.startsWith('[stderr]')) && 
 		(!s.startsWith('[console]'))) this.console(JSON.stringify(msg.trim())+"\n");
 
-	if (sync === undefined) {
-		if (log_conf.sync_log) this.filewriter.queuedWrite(msg, err => {if (err) _errorHandler(err)});
-		else this.filewriter.writeFile(msg, err => {if (err) _errorHandler(err)});
-	} else {
-		try {fs.appendFileSync(this.path, msg);}
-		catch (err) {_errorHandler(err)};
+	if (this.ndjsonLog) {
+		if (sync === undefined) {
+			if (log_conf.sync_log) this.filewriter.queuedWrite(msg, err => {if (err) _errorHandler(err)});
+			else this.filewriter.writeFile(msg, err => {if (err) _errorHandler(err)});
+		} else {
+			try {fs.appendFileSync(this.path, msg);}
+			catch (err) {_errorHandler(err)};
+		}
+	}
+
+	if (this.dbLog) {
+		this.pendingDBLogs.push(s);
+		this.saveTimer = this.saveTimer || setTimeout(_ => this.saveToDB(), log_conf.log_outputs.flush_ms);
 	}
 }
 
@@ -138,3 +147,38 @@ function _getCaller() {
 	if (match) return {filename: match[1], line: match[2], column: match[3]}; 
 	else return {filename: "unknown", line: -1, column: -1}
 }
+
+/* log_file and db_file are a name or a full path, default <name>.ndjson in Monkshu's logs folder and <name>.db in its db folder
+   ndjson runs if ndjsonlog is true in log.json, the DB if dblog is true and you give insert (and schema), read it with logger.query(sql, params) */
+function getLogger(name, {log_file = `${name}.ndjson`, db_file = `${name}.db`, schema = [], insert} = {}) {
+	if (loggers[name]) return loggers[name];
+
+	const logFile = path.resolve(CONSTANTS.LOGDIR, log_file);
+	const filewriter = ffs.createFileWriter(logFile, log_conf.fileCloseTimeOut, "utf8");
+	const logger = loggers[name] = new Logger(logFile, log_conf.max_log_mb*1024*1024, filewriter);
+
+	if (insert && log_conf.log_outputs?.dblog === true) {
+		logger.dbLog = true;
+		logger.pendingDBLogs = [];
+		logger.insertSQL = insert;
+		logger.logsDB = db.getDBDriver("sqlite", path.resolve(CONSTANTS.DBDIR, db_file), schema);
+		logger.dbReady = logger.initLogsDB();
+	}
+	return logger;
+}
+
+Logger.prototype.initLogsDB = async function() {
+	try {
+		await this.logsDB.init();	// creates the DB with the app's schema if it does not exist
+		await this.logsDB.runCmd("PRAGMA journal_mode=WAL");
+		await this.logsDB.runCmd("PRAGMA synchronous=NORMAL");
+	} catch (err) {this.dbLog = false;}
+}
+
+Logger.prototype.saveToDB = async function() {
+	await this.dbReady;
+	this.dbLog = !!await this.logsDB.runCmd(this.insertSQL, [`[${this.pendingDBLogs.splice(0)}]`]);
+	this.saveTimer = this.pendingDBLogs.length && this.dbLog ?setTimeout(_ => this.saveToDB(),log_conf.log_outputs.flush_ms) : null;
+}
+
+Logger.prototype.query = async function(sql, params) {await this.dbReady; return this.logsDB.getQuery(sql, params);}
