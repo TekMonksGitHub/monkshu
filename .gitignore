@@ -1,4 +1,5 @@
 backend/server/logs/*
+backend/server/db/*
 frontend/server/logs/*
 tests/*/*/logs/*
 backend/apps
