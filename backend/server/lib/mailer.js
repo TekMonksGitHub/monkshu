@@ -8,7 +8,9 @@
  */
 const nodemailer = require("nodemailer");
 const crypt = require(CONSTANTS.LIBDIR+"/crypt.js");
+const utils = require(CONSTANTS.LIBDIR+"/utils.js");
 const SERVER_CONF = require(`${CONSTANTS.CONFDIR}/smtp.json`);
+const TRANSPORTERS = {};
 
 /**
  * Sends out email using SMTP protocol.
@@ -16,7 +18,8 @@ const SERVER_CONF = require(`${CONSTANTS.CONFDIR}/smtp.json`);
  * @param {string} title The title of the email
  * @param {string} email_html The email's HTML text
  * @param {string} email_text The email's TEXT format text
- * @param {Object} conf A config object that contains {server, port, secure (true|false), from email address}. If not
+ * @param {Object} conf A config object that contains {server, port, secure (true|false), from email address,
+ *                      optional maxConnections (default 5)}. If not
  *                      provided then conf/smtp.json should contain the right settings.
  * @param {Object} auth An auth object that contains {user: [user id], pass: [password]} for the SMTP server. 
  *                      If not provided then conf/smtp.json should contain the right settings.
@@ -26,8 +29,12 @@ module.exports.email = async function(to, title, email_html, email_text, conf, a
     if (!conf) conf = SERVER_CONF;
     if (!auth) auth = {user: SERVER_CONF.user, pass: crypt.decrypt(SERVER_CONF.password)};
 
-    const smtpConfig = {pool: true, host: conf.server, port: conf.port, secure: conf.secure, auth},
-        transporter = nodemailer.createTransport(smtpConfig);
+    const smtpConfig = {pool: true, host: conf.server, port: conf.port, secure: conf.secure, maxConnections: conf.maxConnections, auth};
+    const transporterKey = utils.hashObject(JSON.stringify(smtpConfig));
+    if (!TRANSPORTERS[transporterKey]) {
+        TRANSPORTERS[transporterKey] = nodemailer.createTransport(smtpConfig);
+    }
+    const transporter = TRANSPORTERS[transporterKey];
 
     try {
         const result = await transporter.sendMail({"from": conf.from, "to": to, "subject": title, "text": email_text, "html": email_html});
